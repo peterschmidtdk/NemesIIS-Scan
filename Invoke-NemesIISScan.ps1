@@ -1,18 +1,23 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    NemesIIS Scan - CVE-2026-142748 exposure, patch & reboot check for Windows servers.
+    NemesIIS Scan - CVE-2026-142748 (NemesIIS) and CVE-2026-105519 exposure, patch & reboot check for Windows servers.
 
 .DESCRIPTION
     For each target the scan answers five questions and writes an HTML, CSV and JSON report:
 
       1. Exposed?        IIS installed/running AND classic ASP.NET (.NET Framework) enabled.
-      2. Which fix?      OS build + installed .NET Framework family -> KB and fixed System.Web.dll build.
-      3. Fix on disk?    System.Web.dll file versions. This is the authoritative check and also
-                         recognises later updates that supersede the December 2026 KB.
+      2. Which fix?      CVE-2026-142748: OS build + .NET family -> KB and fixed System.Web.dll build.
+                         CVE-2026-105519: OS build -> out-of-band KB and fixed OS build revision (UBR).
+      3. Fix on disk?    System.Web.dll file versions and the OS build revision. These are the
+                         authoritative checks and also recognise later updates that supersede the KBs.
       4. Fix in memory?  Last boot vs. patch install time, pending-reboot signals, w3wp start times.
       5. Gaps?           Anything that could not be determined goes into a per-server
                          "manual checks" list instead of being guessed.
+
+    Both CVEs affect the same servers (IIS + classic ASP.NET); a server is PATCHED only when both
+    fixes are installed and active. Forms authentication, the condition for CVE-2026-105519, is
+    detected in site web.config files as an extra risk marker.
 
     Secondary check: CVE-2026-145705 ("iis2bleed", HTTP.sys information disclosure), fixed in the
     December 8 2026 Windows cumulative update.
@@ -56,8 +61,10 @@
 
 .NOTES
     Author : Peter Schmidt
-    Version: 3.1 (2026-12-10)
-    Changes: 3.1 - Report redesign (status headline, combined restart column, author/version in report);
+    Version: 3.2 (2026-12-10)
+    Changes: 3.2 - Adds CVE-2026-105519 (IIS out-of-band, 2026-12-10): OS build check, KB evidence, Forms auth
+                   detection, combined verdict; NemesIIS status updated to exploited / CISA KEV
+             3.1 - Report redesign (status headline, combined restart column, author/version in report);
                    PATCHED - VERIFY removed: unproven restart = REBOOT REQUIRED, other gaps listed but not blocking;
                    exact install time from WU history, System event 19, Setup event 2 and CBS registry; restart history (event 1074);
                    report view filter: IIS installed (default) / IIS + ASP.NET / IIS unknown / all servers
@@ -65,6 +72,8 @@
     Fix matrix: Microsoft .NET Framework release of 2026-12-08 as tabulated by Cycode
       https://cycode.com/blog/nemesiis-cve-2026-142748/
       https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748
+    Out-of-band matrix (CVE-2026-105519): fixed builds from the CVE record, KBs from Microsoft release notes
+      https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519
     Cross-check the matrix against MSRC before using results as compliance evidence.
     Remote targets need WinRM (5985/5986) and local administrator rights.
 #>
@@ -89,20 +98,43 @@ param(
 #region Reference data ------------------------------------------------------------------------------
 $Meta = [ordered]@{
     Tool          = 'NemesIIS Scan'
-    Subtitle      = 'CVE-2026-142748 exposure, patch & reboot check'
-    ScriptVersion = '3.1'
+    Subtitle      = 'CVE-2026-142748 + CVE-2026-105519 exposure, patch & reboot check'
+    ScriptVersion = '3.2'
     VersionDate   = '2026-12-10'
     Author        = 'Peter Schmidt'
     CVE           = 'CVE-2026-142748'
     Name          = 'NemesIIS'
-    CVSS          = '9.8 (CVSS 3.1, Microsoft) - Exploitation More Likely'
+    CVSS          = '9.8 (CVSS 3.1). Exploited in the wild; CISA KEV since 2026-12-09'
     Released      = '2026-12-08'
     Summary       = 'Unauthenticated code injection in the ASP.NET runtime compilation pipeline of .NET Framework 3.5 and 4.6.2-4.8.1. One crafted HTTP request to an ASP.NET application hosted on IIS runs code with the application pool identity. Reproduced against a default IIS + ASP.NET install with the unchanged Default Web Site. ASP.NET Core and .NET 5+ are not affected.'
     Remediation   = 'No workaround published. Install the 2026-12-08 .NET Framework update for the OS and .NET version, then reboot (or at minimum recycle every ASP.NET application pool) so w3wp.exe loads the fixed System.Web.dll.'
     Secondary     = 'CVE-2026-145705 (iis2bleed): HTTP.sys information disclosure, fixed in the 2026-12-08 Windows cumulative update.'
     MatrixSource  = 'Cycode NemesIIS write-up (retrieved 2026-12-09), reflecting the MSRC 2026-12-08 release. Verify against MSRC.'
+    Cve2          = 'CVE-2026-105519'
+    Cve2Name      = 'IIS path equivalence (out-of-band)'
+    Cve2CVSS      = '8.1 (CVSS 3.1), Microsoft severity Critical. Exploited in the wild; CISA KEV since 2026-12-10'
+    Cve2Released  = '2026-12-10'
+    Cve2Summary   = 'Improper resolution of path equivalence in IIS. An unauthenticated attacker can bypass application access restrictions with crafted requests; depending on the app this exposes data or protected functions, causes denial of service or leads to remote code execution. Exploitable where an ASP.NET application uses Forms authentication with configuration-based access restrictions.'
+    Cve2Remediation = 'Install the 2026-12-10 out-of-band Windows cumulative update (or any later cumulative update) and restart. Separate from the 2026-12-08 .NET Framework update: both are needed.'
+    Cve2Source    = 'KB numbers from Microsoft customer guidance for the out-of-band IIS update (2026-12-10); fixed builds from the CVE record. Verify builds against MSRC.'
+    PostExploit   = 'Both flaws were exploited before many servers were patched. If you suspect activity on an exposed server: investigate whether ASP.NET machine keys or other secrets were exposed, and rotate compromised keys using Microsoft-supported guidance. Attackers can use stolen keys to keep access after patching. Rotation can break authentication and protected app data, so plan it, and it does not remove an attacker on its own: investigate and remediate the server. Defender: Exploit:Win32/IISMemLeak.BT (AV) and MDE alerts such as Possible IIS web shell and Suspicious IIS worker process behavior.'
 }
 $PatchDate = [datetime]'2026-12-08'
+
+# CVE-2026-105519: fixed by the 2026-12-10 out-of-band Windows cumulative update. MinUBR = first fixed OS build revision.
+# Sku: Server / Client / Any (build 26100 is both Server 2025 and Windows 11 24H2 with different fixed builds).
+$OobMatrix = @(
+    [ordered]@{ Build = 14393; Sku = 'Any';    OS = 'Server 2016 / Win10 1607'; KB = 'KB5143581'; AltKB = '';          MinUBR = 9784 }
+    [ordered]@{ Build = 17763; Sku = 'Any';    OS = 'Server 2019 / Win10 1809'; KB = 'KB5143582'; AltKB = '';          MinUBR = 9625 }
+    [ordered]@{ Build = 19044; Sku = 'Client'; OS = 'Win10 21H2';               KB = 'KB5143583'; AltKB = '';          MinUBR = 7943 }
+    [ordered]@{ Build = 19045; Sku = 'Client'; OS = 'Win10 22H2';               KB = 'KB5143583'; AltKB = '';          MinUBR = 7943 }
+    [ordered]@{ Build = 20348; Sku = 'Server'; OS = 'Server 2022';              KB = 'KB5143584'; AltKB = '';          MinUBR = 6019 }
+    [ordered]@{ Build = 26100; Sku = 'Server'; OS = 'Server 2025';              KB = 'KB5143580'; AltKB = 'KB5143588'; MinUBR = 34034 }
+    [ordered]@{ Build = 26100; Sku = 'Client'; OS = 'Win11 24H2';               KB = 'KB5143579'; AltKB = 'KB5143587'; MinUBR = 10251 }
+    [ordered]@{ Build = 26200; Sku = 'Client'; OS = 'Win11 25H2';               KB = 'KB5143579'; AltKB = 'KB5143587'; MinUBR = 10251 }
+    [ordered]@{ Build = 26300; Sku = 'Client'; OS = 'Win11 26H2';               KB = 'KB5143579'; AltKB = 'KB5143587'; MinUBR = 10251 }
+    [ordered]@{ Build = 28000; Sku = 'Client'; OS = 'Win11 26H1';               KB = 'KB5143578'; AltKB = '';          MinUBR = 3782 }
+)
 
 # One row per OS build and .NET family. Family: 2.0 = .NET 3.5 (CLR 2), 4.7 = 4.6.2-4.7.2, 4.8, 4.8.1.
 # KB '=4x' means .NET 3.5 is fixed by the same KB as the installed 4.x row.
@@ -140,19 +172,19 @@ $ActionOrder = [string[]]@('INVESTIGATE', 'PATCH REQUIRED', 'ESCALATE', 'REBOOT 
     'NOT EXPOSED - PATCH IN CYCLE', 'PATCHED', 'NOT EXPOSED')
 $ActionHelp = [ordered]@{
     'INVESTIGATE'                 = 'Threat-hunt log pattern hit. Triage before anything else.'
-    'PATCH REQUIRED'              = 'IIS + ASP.NET present and System.Web.dll is below the fixed build.'
-    'ESCALATE'                    = 'IIS + ASP.NET present but no fix is mapped for this OS/.NET (e.g. 2012 R2, .NET below 4.6.2).'
+    'PATCH REQUIRED'              = 'IIS + ASP.NET present and a fix is missing: the .NET update (NemesIIS) and/or the out-of-band Windows update (CVE-2026-105519).'
+    'ESCALATE'                    = 'IIS + ASP.NET present but no fix is mapped for this OS or .NET version (e.g. 2012 R2, .NET below 4.6.2).'
     'REBOOT REQUIRED'             = 'Fix installed, but not proven active: reboot pending, no reboot since the patch, w3wp older than the patch, or the restart time cannot be proven.'
     'CHECK MANUALLY'              = 'Not reachable or not enough data to decide.'
-    'NOT EXPOSED - PATCH IN CYCLE'= 'Vulnerable .NET Framework but no IIS/ASP.NET. Patch in the normal cycle.'
-    'PATCHED'                     = 'IIS + ASP.NET present, fixed System.Web.dll, restart after the patch proven. Other open items (HTTP.sys, containers) are listed separately.'
-    'NOT EXPOSED'                 = 'No IIS or IIS without classic ASP.NET, and files are fixed.'
+    'NOT EXPOSED - PATCH IN CYCLE'= 'A fix is missing, but no IIS/ASP.NET. Patch in the normal cycle.'
+    'PATCHED'                     = 'IIS + ASP.NET present, both fixes installed and active (restart proven). Other open items (HTTP.sys, containers) are listed separately.'
+    'NOT EXPOSED'                 = 'No IIS or IIS without classic ASP.NET, and both fixes are installed.'
 }
 #endregion
 
 #region Remote scan (runs on each target) -----------------------------------------------------------
 $Scan = {
-    param([string]$MatrixJson, [string]$HttpSysJson, [bool]$Hunt, [int]$HuntDays, [string]$HuntPattern, [string]$PatchDateText)
+    param([string]$MatrixJson, [string]$HttpSysJson, [bool]$Hunt, [int]$HuntDays, [string]$HuntPattern, [string]$PatchDateText, [string]$OobJson)
 
     $ErrorActionPreference = 'Stop'
     $manual = New-Object System.Collections.Generic.List[string]
@@ -160,6 +192,8 @@ $Scan = {
     # Windows PowerShell 5.1 emits a JSON array as one object; enumerate explicitly.
     $matrixRaw = ConvertFrom-Json -InputObject $MatrixJson
     $matrix = @(foreach ($m in $matrixRaw) { $m })
+    $oobRaw = ConvertFrom-Json -InputObject $OobJson
+    $oobMatrix = @(foreach ($m in $oobRaw) { $m })
     $httpMin = $HttpSysJson | ConvertFrom-Json
     $patchDate = [datetime]::ParseExact($PatchDateText, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
 
@@ -371,7 +405,9 @@ $Scan = {
     }
     catch { $notes.Add('CBS package inventory incomplete') }
 
-    $kbEvidence = @(foreach ($kb in $requiredKB) {
+    # Install-time evidence for one KB from every source. Used for the .NET KBs and the out-of-band Windows KB.
+    $getEvidence = {
+        param($kb)
         $rx = "(?<![0-9])$kb(?![0-9])"
         $times = New-Object System.Collections.Generic.List[object]
         $srcList = @(
@@ -403,7 +439,8 @@ $Scan = {
             InstalledAt = $at
             Source      = $srcText
         }
-    })
+    }
+    $kbEvidence = @(foreach ($kb in $requiredKB) { & $getEvidence $kb })
 
     $patchAt = $null; $patchSrc = ''
     $dated = @($kbEvidence | Where-Object InstalledAt | Sort-Object InstalledAt -Descending)
@@ -415,6 +452,23 @@ $Scan = {
             ([int]$Matches[1] * 100 + [int]$Matches[2]) -ge ($patchDate.Year * 100 + $patchDate.Month) } | Sort-Object Date)
         if ($netCU.Count) { $patchAt = [datetime]$netCU[0].Date; $patchSrc = "exact time: superseding .NET update - $(($netCU[0].Title -split "`n")[0].Trim())" }
     }
+
+    # ---- CVE-2026-105519: out-of-band Windows cumulative update, checked by OS build --------------
+    # UBR (the revision after the build number) is the authoritative check: any later cumulative update also raises it.
+    $sku = if ($isServer) { 'Server' } else { 'Client' }
+    $oobRow = @($oobMatrix | Where-Object { [int]$_.Build -eq $build -and $_.Sku -in $sku, 'Any' }) | Select-Object -First 1
+    $oobStatus = 'NO FIX MAPPED'; $oobDetail = ''; $oobEvidence = @(); $oobAt = $null; $oobSrc = ''; $oobKb = ''
+    if ($oobRow) {
+        $oobKb = $oobRow.KB
+        $oobEvidence = @(foreach ($k in @($oobRow.KB, $oobRow.AltKB) | Where-Object { $_ }) { & $getEvidence $k })
+        $hotpatch = @($oobEvidence | Where-Object { $oobRow.AltKB -and $_.KB -eq $oobRow.AltKB -and $_.Found })
+        if ([int]$ubr -ge [int]$oobRow.MinUBR) { $oobStatus = 'FIXED'; $oobDetail = "OS build $build.$ubr is at or above $build.$($oobRow.MinUBR)" }
+        elseif ($hotpatch.Count) { $oobStatus = 'FIXED'; $oobDetail = "Hotpatch $($oobRow.AltKB) installed (build $build.$ubr)" }   # Server 2025 KB5143588, Win11 KB5143587
+        else { $oobStatus = 'VULNERABLE'; $oobDetail = "OS build $build.$ubr is below $build.$($oobRow.MinUBR)" }
+        $d = @($oobEvidence | Where-Object InstalledAt | Sort-Object InstalledAt -Descending)
+        if ($d.Count) { $oobAt = $d[0].InstalledAt; $oobSrc = "$($d[0].KB) - $($d[0].Source)" }
+    }
+    else { $manual.Add("OS build $build ($sku) is not in the CVE-2026-105519 fix table (out of support, or newer than the table). Check MSRC for an update for this OS.") }
 
     # Recent restarts with who/what initiated them (System event 1074).
     $rebootHistory = @()
@@ -435,6 +489,10 @@ $Scan = {
     }
     catch { }  # No ConfigMgr client
     $rebootPending = $signals.Count -gt 0
+    # The OS build only moves to the fixed revision when the update completes at restart.
+    if ($oobStatus -eq 'VULNERABLE' -and $rebootPending -and @($oobEvidence | Where-Object Found).Count) {
+        $oobStatus = 'REBOOT PENDING'; $oobDetail += "; $oobKb installed, waiting for restart"
+    }
     # PendingFileRenameOperations is set by many installers; reported, but not treated as a pending reboot on its own.
     if ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations) {
         $signals.Add('PendingFileRename (info only)')
@@ -475,7 +533,11 @@ $Scan = {
     # ---- HTTP.sys / iis2bleed (CVE-2026-145705) ---------------------------------------------------
     $httpStatus = 'UNVERIFIED'; $httpDetail = ''
     $minUbr = $httpMin."$build"
-    if ($minUbr) {
+    if ($oobRow -and [int]$ubr -ge [int]$oobRow.MinUBR) {
+        # The 2026-12-10 out-of-band update is cumulative, so it also carries the 2026-12-08 Windows fixes.
+        $httpStatus = 'PATCHED'; $httpDetail = "OS build $build.$ubr includes the December 2026 cumulative updates"
+    }
+    elseif ($minUbr) {
         $httpStatus = if ([int]$ubr -ge [int]$minUbr) { 'PATCHED' } else { 'NOT PATCHED' }
         $httpDetail = "UBR $ubr vs required $minUbr"
     }
@@ -492,10 +554,28 @@ $Scan = {
         $manual.Add("CVE-2026-145705 (HTTP.sys): $httpStatus. Confirm OS build $build.$ubr is at or above the December 2026 cumulative update.")
     }
 
+    # ---- Forms authentication (condition for CVE-2026-105519) -------------------------------------
+    # Heuristic: web.config files in each site root and up to 3 levels below. Apps outside the site folder are not checked.
+    $formsSites = New-Object System.Collections.Generic.List[string]
+    foreach ($s in $sites) {
+        if (-not $s.PhysicalPath -or -not (Test-Path -LiteralPath $s.PhysicalPath)) { continue }
+        try {
+            foreach ($c in @(Get-ChildItem -LiteralPath $s.PhysicalPath -Filter web.config -Recurse -Depth 3 -File -ErrorAction SilentlyContinue)) {
+                if (Select-String -LiteralPath $c.FullName -Pattern '<authentication[^>]*mode\s*=\s*"Forms"' -Quiet) { $formsSites.Add($s.Name); break }
+            }
+        }
+        catch { }
+    }
+    $formsAuth = if ($formsSites.Count) { 'YES' } elseif ($iisInstalled -eq 'NO') { 'NO' } elseif ($mwaOK) { 'NOT FOUND' } else { 'UNKNOWN' }
+    if ($formsSites.Count) { $notes.Add("Forms authentication found in: $($formsSites -join ', '). These sites match the exploitation condition for CVE-2026-105519.") }
+
     # ---- Context ----------------------------------------------------------------------------------
     $exchange   = Test-Path 'HKLM:\SOFTWARE\Microsoft\ExchangeServer\v15\Setup'
     $sharepoint = Test-Path 'HKLM:\SOFTWARE\Microsoft\Shared Tools\Web Server Extensions\16.0'
     if ($exchange -or $sharepoint) { $notes.Add('Exchange/SharePoint server: ASP.NET on .NET Framework, treat as high priority.') }
+    if ($exposure -like 'EXPOSED*') {
+        $notes.Add('Both CVEs were exploited in the wild. If this server was reachable from untrusted networks before patching, check for compromise and rotate ASP.NET machine keys after patching.')
+    }
     $containerHost = [bool](Get-Service docker, containerd -ErrorAction SilentlyContinue)
     if ($containerHost) {
         $manual.Add('Container runtime present: host patching does not update .NET Framework inside Windows container images. Rebuild ASP.NET images from aspnet 4.8/4.8.1 tags dated 20261208 or later; .NET 3.5 images need the update installed in the Dockerfile.')
@@ -567,6 +647,15 @@ $Scan = {
         W3wpCount        = $workers.Count
         StaleW3wp        = $staleW3wp
         Workers          = $workers
+        OobKB            = $oobKb
+        OobMinBuild      = if ($oobRow) { "$build.$($oobRow.MinUBR)" } else { '' }
+        OobStatus        = $oobStatus
+        OobDetail        = $oobDetail
+        OobEvidence      = $oobEvidence
+        OobInstalledAt   = $oobAt
+        OobTimeSource    = $oobSrc
+        FormsAuth        = $formsAuth
+        FormsAuthSites   = ($formsSites -join ', ')
         HttpSys          = $httpStatus
         HttpSysDetail    = $httpDetail
         Sites            = $sites
@@ -593,34 +682,51 @@ function New-ErrorResult {
         RequiredKB = ''; KBEvidence = @(); FileStatus = 'UNKNOWN'; Files = @(); PatchInstalledAt = $null; PatchTimeSource = ''
         LastBoot = $null; UptimeDays = $null; RebootPending = $null; RebootSignals = ''; RebootAfterPatch = 'UNKNOWN'; RebootHistory = @()
         W3wpCount = $null; StaleW3wp = $null; Workers = @(); HttpSys = 'UNVERIFIED'; HttpSysDetail = ''
+        OobKB = ''; OobMinBuild = ''; OobStatus = 'UNKNOWN'; OobDetail = ''; OobEvidence = @(); OobInstalledAt = $null; OobTimeSource = ''; FormsAuth = 'UNKNOWN'; FormsAuthSites = ''
         Sites = @(); AppPools = @(); HuntEnabled = $false; HuntSince = $null; HuntLogHits = @(); HuntWebFiles = @(); HuntEvent1309 = $null
         ManualChecks = @("Not assessed: $Message. Check DNS, WinRM (5985/5986), firewall and credentials, or run the script locally on the server.")
         Notes = @(); ScanError = $Message
     }
 }
 
+function Get-CveStates {
+    # Per-CVE state for one server: VULN, NOFIX, REBOOT, OK or UNKNOWN.
+    param($r)
+    $kbSeen = @($r.KBEvidence | Where-Object { $_.Found }).Count -gt 0
+    $net = switch ($r.FileStatus) {
+        'VULNERABLE'    { if ($r.RebootPending -and $kbSeen) { 'REBOOT' } else { 'VULN' } }
+        'NO FIX MAPPED' { 'NOFIX' }
+        # Only a proven restart after the .NET patch counts: w3wp.exe must have loaded the new System.Web.dll.
+        'FIXED'         { if ($r.RebootPending -or $r.RebootAfterPatch -ne 'YES' -or $r.StaleW3wp -gt 0) { 'REBOOT' } else { 'OK' } }
+        default         { 'UNKNOWN' }
+    }
+    $oob = switch ($r.OobStatus) {
+        'VULNERABLE'     { 'VULN' }
+        'REBOOT PENDING' { 'REBOOT' }
+        'NO FIX MAPPED'  { 'NOFIX' }
+        # The OS build only reaches the fixed revision after the update completes at restart.
+        'FIXED'          { if ($r.RebootPending) { 'REBOOT' } else { 'OK' } }
+        default          { 'UNKNOWN' }
+    }
+    @{ Net = $net; Oob = $oob }
+}
+
 function Get-NemesAction {
     param($r)
     if ($r.ScanError) { return 'CHECK MANUALLY' }
     if (@($r.HuntLogHits).Count) { return 'INVESTIGATE' }
+    $st = Get-CveStates $r
+    $all = @($st.Net, $st.Oob)
     $exposed = "$($r.Exposure)" -like 'EXPOSED*' -or $r.Exposure -eq 'UNKNOWN'
-    $kbSeen  = @($r.KBEvidence | Where-Object { $_.Found }).Count -gt 0
-    switch ($r.FileStatus) {
-        'VULNERABLE' {
-            if (-not $exposed) { return 'NOT EXPOSED - PATCH IN CYCLE' }
-            # Installed but files are swapped at reboot.
-            if ($r.RebootPending -and $kbSeen) { return 'REBOOT REQUIRED' }
-            return 'PATCH REQUIRED'
-        }
-        'NO FIX MAPPED' { if ($exposed) { return 'ESCALATE' } else { return 'NOT EXPOSED - PATCH IN CYCLE' } }
-        'FIXED' {
-            if (-not $exposed) { return 'NOT EXPOSED' }
-            # Only a proven restart after the patch counts as PATCHED; anything less needs a reboot/recycle.
-            if ($r.RebootPending -or $r.RebootAfterPatch -ne 'YES' -or $r.StaleW3wp -gt 0) { return 'REBOOT REQUIRED' }
-            return 'PATCHED'
-        }
-        default { return 'CHECK MANUALLY' }
+    if (-not $exposed) {
+        if ($all -contains 'VULN' -or $all -contains 'NOFIX' -or $all -contains 'UNKNOWN') { return 'NOT EXPOSED - PATCH IN CYCLE' }
+        return 'NOT EXPOSED'
     }
+    if ($all -contains 'VULN')    { return 'PATCH REQUIRED' }
+    if ($all -contains 'NOFIX')   { return 'ESCALATE' }
+    if ($all -contains 'UNKNOWN') { return 'CHECK MANUALLY' }
+    if ($all -contains 'REBOOT')  { return 'REBOOT REQUIRED' }
+    return 'PATCHED'
 }
 
 function ConvertTo-HtmlText($v) { [System.Net.WebUtility]::HtmlEncode([string]$v) }
@@ -649,11 +755,11 @@ function Get-RestartState($r) {
         if ($r.RebootAfterPatch -eq 'YES') { return @('Restarted after patch', 'good') }
         return @('Restart not proven', 'warn')
     }
-    return @('n/a - not patched', 'mute')
+    return @('n/a - .NET fix missing', 'mute')
 }
 
 function New-NemesHtml {
-    param($Results, $Meta, $Matrix, $ActionOrder, $ActionHelp, [switch]$LocalOnly, [string]$View = 'IIS')
+    param($Results, $Meta, $Matrix, $ActionOrder, $ActionHelp, [switch]$LocalOnly, [string]$View = 'IIS', $OobMatrix = @())
     $sb = New-Object System.Text.StringBuilder
     $css = @'
 <style>
@@ -712,8 +818,8 @@ apply();
     [void]$sb.Append('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">')
     [void]$sb.AppendFormat('<meta name="author" content="{0}"><meta name="generator" content="{1} v{2}">', (ConvertTo-HtmlText $Meta.Author), $Meta.Tool, $Meta.ScriptVersion)
     [void]$sb.AppendFormat('<title>{0} - {1}</title>{2}</head><body>', $Meta.Tool, (Get-Date -Format 'yyyy-MM-dd'), $css)
-    [void]$sb.AppendFormat('<header><h1>{0}</h1><p>{1} &middot; generated {2} &middot; {3} server(s) &middot; v{4} by {8}</p><span class="cve">{5} &middot; {6} &middot; CVSS 9.8 &middot; fix released {7}</span></header><main>',
-        $Meta.Tool, (ConvertTo-HtmlText $Meta.Subtitle), (Get-Date -Format 'yyyy-MM-dd HH:mm'), $total, $Meta.ScriptVersion, $Meta.CVE, $Meta.Name, $Meta.Released, (ConvertTo-HtmlText $Meta.Author))
+    [void]$sb.AppendFormat('<header><h1>{0}</h1><p>{1} &middot; generated {2} &middot; {3} server(s) &middot; v{4} by {8}</p><span class="cve">{5} &middot; {6} &middot; CVSS 9.8 &middot; fix {7}</span> <span class="cve">{9} &middot; IIS out-of-band &middot; CVSS 8.1 &middot; fix {10}</span></header><main>',
+        $Meta.Tool, (ConvertTo-HtmlText $Meta.Subtitle), (Get-Date -Format 'yyyy-MM-dd HH:mm'), $total, $Meta.ScriptVersion, $Meta.CVE, $Meta.Name, $Meta.Released, (ConvertTo-HtmlText $Meta.Author), $Meta.Cve2, $Meta.Cve2Released)
 
     # ---- Scope notice for a single local scan ----
     if ($LocalOnly) {
@@ -725,13 +831,13 @@ apply();
     $exposed = @($sorted | Where-Object { "$($_.Exposure)" -like 'EXPOSED*' })
     $segments = @(
         @{ Label = 'Protected (patched + restarted)'; Color = 'var(--good)'; N = @($exposed | Where-Object { $_.Action -eq 'PATCHED' }).Count }
-        @{ Label = 'Patched, restart needed';         Color = 'var(--warn)'; N = @($exposed | Where-Object { $_.Action -eq 'REBOOT REQUIRED' }).Count }
+        @{ Label = 'Fixes installed, restart needed';         Color = 'var(--warn)'; N = @($exposed | Where-Object { $_.Action -eq 'REBOOT REQUIRED' }).Count }
         @{ Label = 'Not patched / no fix / investigate'; Color = 'var(--bad)'; N = @($exposed | Where-Object { $_.Action -in 'PATCH REQUIRED', 'ESCALATE', 'INVESTIGATE' }).Count }
         @{ Label = 'Undetermined';                    Color = 'var(--unk)';  N = @($exposed | Where-Object { $_.Action -eq 'CHECK MANUALLY' }).Count }
     )
     [void]$sb.Append('<section><h2>Status</h2>')
     if ($exposed.Count) {
-        [void]$sb.AppendFormat('<p class="headline"><b>{0} of {1}</b> server(s) running IIS + ASP.NET protected</p><div class="bar">', $segments[0].N, $exposed.Count)
+        [void]$sb.AppendFormat('<p class="headline"><b>{0} of {1}</b> server(s) running IIS + ASP.NET protected against both CVEs</p><div class="bar">', $segments[0].N, $exposed.Count)
         foreach ($s in $segments) { if ($s.N) { [void]$sb.AppendFormat('<span style="width:{0}%;background:{1}" title="{2}">{3}</span>', [math]::Round(100 * $s.N / $exposed.Count, 2), $s.Color, $s.Label, $s.N) } }
         [void]$sb.Append('</div><div class="legend">')
         foreach ($s in $segments) { [void]$sb.AppendFormat('<span><i style="background:{0}"></i>{1}: <b>{2}</b></span>', $s.Color, $s.Label, $s.N) }
@@ -752,7 +858,8 @@ apply();
     $facts = [ordered]@{
         'servers scanned'          = $total
         'with IIS'                 = & $count { $_.IISInstalled -eq 'YES' }
-        'with vulnerable .NET'     = & $count { $_.FileStatus -eq 'VULNERABLE' }
+        'missing .NET fix'         = & $count { $_.FileStatus -eq 'VULNERABLE' }
+        'missing OOB fix'          = & $count { $_.OobStatus -eq 'VULNERABLE' }
         'reboot pending'           = & $count { $_.RebootPending -eq $true }
         'unreachable'              = & $count { $_.ScanError }
         'open manual checks'       = (@($sorted | ForEach-Object { @($_.ManualChecks).Count }) | Measure-Object -Sum).Sum
@@ -766,7 +873,7 @@ apply();
     $nUnk = & $count { $_.IISInstalled -eq 'UNKNOWN' -or $_.Exposure -eq 'UNKNOWN' }
     [void]$sb.AppendFormat('<section><h2>Servers</h2><div class="toolbar"><div class="seg" id="view" data-default="{0}" title="Only servers with IIS can be attacked through NemesIIS"><button data-view="IIS">IIS installed<span>{1}</span></button><button data-view="Exposed">IIS + ASP.NET (affected)<span>{2}</span></button><button data-view="Unknown">IIS unknown<span>{4}</span></button><button data-view="All">All servers<span>{3}</span></button></div><input type="search" id="q" placeholder="Filter by server, OS, KB, status..."><span class="muted">Click a tile to filter by action, a header to sort.</span></div><p class="hidden-note" id="hiddenNote"></p><div class="scroll"><table id="main"><thead><tr>',
         $View, $nIIS, $nExp, $total, $nUnk)
-    foreach ($h in 'Server', 'Action', 'IIS', 'ASP.NET', 'OS', '.NET', 'NemesIIS patch', 'Restart', 'Last boot', 'HTTP.sys', 'Open checks') { [void]$sb.AppendFormat('<th>{0}</th>', $h) }
+    foreach ($h in 'Server', 'Action', 'IIS', 'ASP.NET', 'OS', '.NET', '.NET fix (142748)', 'OS fix (105519)', 'Restart', 'Last boot', 'HTTP.sys', 'Open checks') { [void]$sb.AppendFormat('<th>{0}</th>', $h) }
     [void]$sb.Append('</tr></thead><tbody>')
     $patchLabel = @{ 'FIXED' = @('Patched', 'good'); 'VULNERABLE' = @('Not patched', 'bad'); 'NO FIX MAPPED' = @('No fix available', 'bad'); 'UNKNOWN' = @('Unknown', 'warn') }
     foreach ($r in $sorted) {
@@ -788,10 +895,13 @@ apply();
         [void]$sb.AppendFormat('<tr class="row-{0}" data-action="{1}" data-iis="{2}" data-exposed="{3}">', $lvl, (ConvertTo-HtmlText $r.Action), $rowIIS, $rowExp)
         [void]$sb.AppendFormat('<td class="nw"><b>{0}</b><span class="sub">{1}</span></td>', (ConvertTo-HtmlText $r.ComputerName), $expShort)
         [void]$sb.AppendFormat('<td data-sort="{0}">{1}</td>', [array]::IndexOf($ActionOrder, $r.Action), (Get-Badge $r.Action $lvl))
-        [void]$sb.AppendFormat('<td>{0}</td><td>{1}</td>', $iis, $asp)
+        [void]$sb.AppendFormat('<td>{0}</td><td class="nw">{1}{2}</td>', $iis, $asp, $(if ($r.FormsAuth -eq 'YES') { '<span class="sub">Forms auth</span>' } else { '' }))
         [void]$sb.AppendFormat('<td class="nw">{0}<span class="sub">{1}</span></td>', (ConvertTo-HtmlText $osShort), (ConvertTo-HtmlText $r.Build))
         [void]$sb.AppendFormat('<td class="nw">{0}{1}</td>', (ConvertTo-HtmlText $r.NetFramework4), $(if ($r.NetFx35) { '<span class="sub">+ 3.5</span>' } else { '' }))
         [void]$sb.AppendFormat('<td class="nw" title="{0}">{1}<span class="sub">{2}</span></td>', $verTip, (Get-Badge $pl[0] $pl[1]), $(if ($kbs) { $kbs } else { ConvertTo-HtmlText $r.RequiredKB }))
+        $ol = switch ($r.OobStatus) { 'FIXED' { @('Patched', 'good') } 'VULNERABLE' { @('Not patched', 'bad') } 'REBOOT PENDING' { @('Reboot pending', 'warn') } 'NO FIX MAPPED' { @('No fix available', 'bad') } default { @('Unknown', 'warn') } }
+        $oobKbCell = @(foreach ($e in @($r.OobEvidence)) { if ($e.Found) { "$($e.KB) &#10003;" } else { "$($e.KB) &#10007;" } }) -join ' '
+        [void]$sb.AppendFormat('<td class="nw" title="{0}">{1}<span class="sub">{2}</span></td>', (ConvertTo-HtmlText $r.OobDetail), (Get-Badge $ol[0] $ol[1]), $(if ($oobKbCell) { $oobKbCell } else { ConvertTo-HtmlText $r.OobKB }))
         [void]$sb.AppendFormat('<td class="nw">{0}<span class="sub">{1}</span></td>', (Get-Badge $rs[0] $rs[1]), $(if ($r.PatchInstalledAt) { 'patch {0}{1}<br>boot {2}' -f (Format-When $r.PatchInstalledAt), $(if ("$($r.PatchTimeSource)" -like '*date only*') { ' (date only)' } else { '' }), (Format-When $r.LastBoot) } else { '' }))
         [void]$sb.AppendFormat('<td class="nw" data-sort="{0}">{1}<span class="sub">{2}</span></td>', $(if ($r.LastBoot) { ([datetime]$r.LastBoot).ToString('s') } else { '' }), (Format-When $r.LastBoot), $(if ($null -ne $r.UptimeDays) { "up $($r.UptimeDays) d" } else { '' }))
         $hs = if ($r.HttpSys -in 'PATCHED', 'LIKELY PATCHED') { 'good' } elseif ($r.HttpSys -in 'NOT PATCHED', 'LIKELY MISSING') { 'bad' } else { 'warn' }
@@ -823,16 +933,18 @@ apply();
             (ConvertTo-HtmlText $r.MatrixOS), (ConvertTo-HtmlText $(if ($r.AspNetSignals) { $r.AspNetSignals } else { 'none' })), (ConvertTo-HtmlText $r.IISVersion), $r.Exchange, $r.SharePoint, $r.ContainerHost)
         [void]$sb.AppendFormat('<p>Patch time source: {0} &middot; Reboot signals: {1} &middot; HTTP.sys: {2}</p>',
             (ConvertTo-HtmlText $(if ($r.PatchTimeSource) { $r.PatchTimeSource } else { 'not found' })), (ConvertTo-HtmlText $(if ($r.RebootSignals) { $r.RebootSignals } else { 'none' })), (ConvertTo-HtmlText $r.HttpSysDetail))
+        [void]$sb.AppendFormat('<p>CVE-2026-105519: <b>{0}</b> ({1}; required {2} or later) &middot; Forms authentication: {3}{4}</p>',
+            (ConvertTo-HtmlText $r.OobStatus), (ConvertTo-HtmlText $r.OobDetail), (ConvertTo-HtmlText $r.OobMinBuild), (ConvertTo-HtmlText $r.FormsAuth), $(if ($r.FormsAuthSites) { ' (' + (ConvertTo-HtmlText $r.FormsAuthSites) + ')' } else { '' }))
         [void]$sb.Append('<h3>System.Web.dll</h3><table><tr><th>Path</th><th>Family</th><th>Version</th><th>Fixed build</th><th>Status</th></tr>')
         foreach ($f in @($r.Files)) {
             [void]$sb.AppendFormat('<tr><td><code>{0}</code></td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>', (ConvertTo-HtmlText $f.Path), $f.Family, $f.Version, $f.FixedVersion,
                 (Get-Badge $f.Status $(if ($f.Status -eq 'FIXED') { 'good' } else { 'bad' })))
         }
         [void]$sb.Append('</table>')
-        if (@($r.KBEvidence).Count) {
+        if (@($r.KBEvidence).Count -or @($r.OobEvidence).Count) {
             [void]$sb.Append('<h3>Patch install vs. last boot</h3><table><tr><th>KB</th><th>Get-HotFix</th><th>WU history</th><th>Event log</th><th>CBS</th><th>Installed</th><th>Last boot</th><th>Rebooted after</th><th>Evidence</th></tr>')
             $yn = { param($v) if ($v) { '&#10003;' } else { '&ndash;' } }
-            foreach ($e in @($r.KBEvidence)) {
+            foreach ($e in @($r.KBEvidence) + @($r.OobEvidence)) {
                 $after = if (-not $e.InstalledAt) { Get-Badge 'Unknown' 'warn' }
                          elseif ("$($e.Source)" -like '*date only*') { if (([datetime]$r.LastBoot).Date -gt ([datetime]$e.InstalledAt).Date) { Get-Badge 'Yes' 'good' } elseif (([datetime]$r.LastBoot).Date -lt ([datetime]$e.InstalledAt).Date) { Get-Badge 'No' 'bad' } else { Get-Badge 'Same day' 'warn' } }
                          elseif ([datetime]$r.LastBoot -gt [datetime]$e.InstalledAt) { Get-Badge 'Yes' 'good' } else { Get-Badge 'No' 'bad' }
@@ -876,7 +988,11 @@ apply();
     foreach ($k in 'CVE', 'Name', 'CVSS', 'Released') { [void]$sb.AppendFormat('<b>{0}</b><span>{1}</span>', $k, (ConvertTo-HtmlText $Meta[$k])) }
     [void]$sb.AppendFormat('<b>Issue</b><span>{0}</span><b>Fix</b><span>{1}</span><b>Also</b><span>{2}</span></div>',
         (ConvertTo-HtmlText $Meta.Summary), (ConvertTo-HtmlText $Meta.Remediation), (ConvertTo-HtmlText $Meta.Secondary))
-    [void]$sb.Append('<h3>How the verdict is made</h3><ul><li><b>Exposed</b> = IIS installed and classic ASP.NET enabled (feature, InetStp component or PageHandlerFactory handler).</li><li><b>Patched</b> = every System.Web.dll at or above the fixed build for its .NET family. KB presence is supporting evidence only; later updates supersede it.</li><li><b>Restarted</b> = no pending reboot, last boot after the patch install, and no w3wp.exe older than the patch.</li><li>Anything undeterminable is listed under Manual checks, never assumed.</li></ul>')
+    [void]$sb.Append('<h3 style="margin-top:18px">Second CVE</h3><div class="kv">')
+    [void]$sb.AppendFormat('<b>CVE</b><span>{0}</span><b>Name</b><span>{1}</span><b>CVSS</b><span>{2}</span><b>Released</b><span>{3}</span><b>Issue</b><span>{4}</span><b>Fix</b><span>{5}</span></div>',
+        $Meta.Cve2, (ConvertTo-HtmlText $Meta.Cve2Name), (ConvertTo-HtmlText $Meta.Cve2CVSS), $Meta.Cve2Released, (ConvertTo-HtmlText $Meta.Cve2Summary), (ConvertTo-HtmlText $Meta.Cve2Remediation))
+    [void]$sb.AppendFormat('<h3>After patching</h3><p>{0}</p>', (ConvertTo-HtmlText $Meta.PostExploit))
+    [void]$sb.Append('<h3>How the verdict is made</h3><ul><li><b>Exposed</b> = IIS installed and classic ASP.NET enabled (feature, InetStp component or PageHandlerFactory handler). The same servers are in scope for both CVEs; Forms authentication is shown as an extra risk marker for CVE-2026-105519.</li><li><b>.NET fix (CVE-2026-142748)</b> = every System.Web.dll at or above the fixed build for its .NET family. KB presence is supporting evidence only; later updates supersede it.</li><li><b>OS fix (CVE-2026-105519)</b> = OS build revision (UBR) at or above the fixed build, or the Server 2025 hotpatch installed. Any later cumulative update also passes.</li><li><b>Restarted</b> = no pending reboot, last boot after the .NET patch install, and no w3wp.exe older than it. The OS build only changes once the out-of-band update completes at restart.</li><li><b>PATCHED</b> requires both fixes installed and active. Anything undeterminable is listed under Manual checks, never assumed.</li></ul>')
     [void]$sb.Append('<h3>Actions</h3><ul>')
     foreach ($a in $ActionOrder) { [void]$sb.AppendFormat('<li>{0} {1}</li>', (Get-Badge $a (Get-ActionLevel $a)), (ConvertTo-HtmlText $ActionHelp[$a])) }
     [void]$sb.Append('</ul><h3>Fix matrix used</h3><table><tr><th>OS</th><th>Build</th><th>.NET family</th><th>KB</th><th>Fixed System.Web.dll</th></tr>')
@@ -887,7 +1003,12 @@ apply();
     }
     [void]$sb.AppendFormat('</table><p class="muted">Source: {0} Builds not in the matrix (for example Server 2012 R2) = no fix mapped; confirm on MSRC.</p>', (ConvertTo-HtmlText $Meta.MatrixSource))
     [void]$sb.Append('<p class="muted">Limits: patch and restart state only, not a compromise assessment. Internet exposure of bindings is not determined. A missing KB does not prove a missing fix; file versions decide.</p>')
-    [void]$sb.Append('<p class="muted">References: https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748 &middot; https://cycode.com/blog/nemesiis-cve-2026-142748/</p></section>')
+    [void]$sb.Append('<h3>Fix matrix used: CVE-2026-105519 (out-of-band Windows update, 2026-12-10)</h3><table><tr><th>OS</th><th>Build</th><th>KB</th><th>Fixed OS build</th></tr>')
+    foreach ($m in $OobMatrix) {
+        [void]$sb.AppendFormat('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{1}.{3}</td></tr>', (ConvertTo-HtmlText $m.OS), $m.Build, $(if ($m.AltKB) { "$($m.KB) (hotpatch $($m.AltKB))" } else { $m.KB }), $m.MinUBR)
+    }
+    [void]$sb.AppendFormat('</table><p class="muted">Source: {0}</p>', (ConvertTo-HtmlText $Meta.Cve2Source))
+    [void]$sb.Append('<p class="muted">References: https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748 &middot; https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519 &middot; https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519 &middot; https://cycode.com/blog/nemesiis-cve-2026-142748/</p></section>')
     [void]$sb.AppendFormat('</main><footer>{0} v{1} ({2}) &middot; Author: {3} &middot; generated on {4} by {5}</footer>',
         $Meta.Tool, $Meta.ScriptVersion, $Meta.VersionDate, (ConvertTo-HtmlText $Meta.Author), (ConvertTo-HtmlText $env:COMPUTERNAME), (ConvertTo-HtmlText "$env:USERDOMAIN\$env:USERNAME"))
     [void]$sb.Append($js + '</body></html>')
@@ -935,13 +1056,13 @@ else { Write-Host "Targets: $($targets.Count) ($($remoteTargets.Count) remote, t
 
 # Hashtables must have string keys for ConvertTo-Json in Windows PowerShell 5.1.
 $httpTable = @{}; foreach ($k in $HttpSysMinUBR.Keys) { $httpTable["$k"] = $HttpSysMinUBR[$k] }
-$scanArgs = @(($Matrix | ConvertTo-Json -Compress), ($httpTable | ConvertTo-Json -Compress), $ThreatHunt.IsPresent, $HuntDays, $HuntPattern, $PatchDate.ToString('yyyy-MM-dd'))
+$scanArgs = @(($Matrix | ConvertTo-Json -Compress), ($httpTable | ConvertTo-Json -Compress), $ThreatHunt.IsPresent, $HuntDays, $HuntPattern, $PatchDate.ToString('yyyy-MM-dd'), ($OobMatrix | ConvertTo-Json -Compress))
 
 $results = New-Object System.Collections.Generic.List[object]
 function Write-ServerLine($r) {
     $lvl = Get-ActionLevel $r.Action
     $col = @{ bad = 'Red'; warn = 'Yellow'; info = 'Cyan'; good = 'Green' }[$lvl]
-    Write-Host ('  {0,-28} {1,-30} IIS:{2,-8} ASP.NET:{3,-8} Files:{4,-14} RebootPending:{5}' -f $r.ComputerName, $r.Action, $r.IISInstalled, $r.AspNet, $r.FileStatus, $r.RebootPending) -ForegroundColor $col
+    Write-Host ('  {0,-28} {1,-30} IIS:{2,-8} ASP.NET:{3,-8} .NET:{4,-14} OS:{5,-15} RebootPending:{6}' -f $r.ComputerName, $r.Action, $r.IISInstalled, $r.AspNet, $r.FileStatus, $r.OobStatus, $r.RebootPending) -ForegroundColor $col
 }
 
 if ($localTargets.Count) {
@@ -989,7 +1110,7 @@ $sorted = @($results | Sort-Object @{ Expression = { [array]::IndexOf($ActionOrd
 $sorted | Select-Object ComputerName, Action, IISInstalled, IISRunning, AspNet, Exposure, OS, Build, NetFramework4, NetFx35, RequiredKB,
     @{ n = 'KBFound'; e = { (@($_.KBEvidence | ForEach-Object { '{0}={1}' -f $_.KB, ($_.Found) }) -join '; ') } },
     FileStatus, @{ n = 'SystemWebVersions'; e = { (@($_.Files | ForEach-Object { '{0} ({1})' -f $_.Version, $_.Family } | Sort-Object -Unique) -join '; ') } },
-    PatchInstalledAt, PatchTimeSource, LastBoot, UptimeDays, RebootPending, RebootSignals, RebootAfterPatch, W3wpCount, StaleW3wp,
+    PatchInstalledAt, PatchTimeSource, OobKB, OobMinBuild, OobStatus, OobDetail, OobInstalledAt, FormsAuth, FormsAuthSites, LastBoot, UptimeDays, RebootPending, RebootSignals, RebootAfterPatch, W3wpCount, StaleW3wp,
     HttpSys, HttpSysDetail, Exchange, SharePoint, ContainerHost,
     @{ n = 'ManualChecks'; e = { @($_.ManualChecks) -join ' | ' } }, ScanError,
     @{ n = 'ScanTool'; e = { '{0} v{1} ({2})' -f $Meta.Tool, $Meta.ScriptVersion, $Meta.Author } } |
@@ -999,7 +1120,7 @@ $sorted | Select-Object ComputerName, Action, IISInstalled, IISRunning, AspNet, 
     Export-Csv (Join-Path $OutputPath 'ManualChecks.csv') -NoTypeInformation -Encoding UTF8
 
 ConvertTo-Json -InputObject @($sorted) -Depth 6 | Set-Content (Join-Path $OutputPath 'Details.json') -Encoding UTF8
-New-NemesHtml -Results $sorted -Meta $Meta -Matrix $Matrix -ActionOrder $ActionOrder -ActionHelp $ActionHelp -LocalOnly:$localOnly -View $ReportView |
+New-NemesHtml -Results $sorted -Meta $Meta -Matrix $Matrix -ActionOrder $ActionOrder -ActionHelp $ActionHelp -LocalOnly:$localOnly -View $ReportView -OobMatrix $OobMatrix |
     Set-Content (Join-Path $OutputPath 'Report.html') -Encoding UTF8
 
 Write-Host "`nSummary ($($sorted.Count) servers, $($timer.Elapsed.ToString('hh\:mm\:ss'))):" -ForegroundColor Cyan
