@@ -1,2 +1,239 @@
 # NemesIIS Scan
-PowerShell to check a server or scan all servers in AD for if they have IIS or have been patched for the NemesIIS vulnerbility (CVE-2026-142748).
+
+**CVE-2026-142748 exposure, patch & reboot check for Windows servers running IIS + ASP.NET**
+
+`Invoke-NemesIISScan.ps1` finds out, for one server or every server in Active Directory, whether it can be attacked through NemesIIS, whether the December 2026 .NET Framework fix is installed, and whether that fix is actually active because the server has been restarted. The output is an HTML report that lets you filter and sort servers, plus CSV and JSON exports for further processing.
+
+![Report preview](docs/report-preview.png)
+
+---
+
+## About the vulnerability
+
+| | |
+|---|---|
+| **CVE** | [CVE-2026-142748](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) ("NemesIIS") |
+| **Severity** | CVSS 3.1 9.8, Microsoft: *Exploitation More Likely* |
+| **Fix released** | 2026-12-08 (.NET Framework security update) |
+| **Affected** | ASP.NET runtime compilation in .NET Framework 3.5 and 4.6.2 – 4.8.1, hosted on IIS. Windows 10/11 and Windows Server 2016 – 2025. |
+| **Not affected** | ASP.NET Core and .NET 5 or later |
+| **Attack** | An unauthenticated attacker sends one crafted HTTP request to an ASP.NET application and runs code with the application pool identity. The finder reproduced it on a default IIS + ASP.NET install with the unchanged Default Web Site. |
+| **Workaround** | None published. Install the update, then reboot (or at minimum recycle every ASP.NET application pool). |
+
+The scan also reports on **CVE-2026-145705 ("iis2bleed")**, an HTTP.sys information disclosure flaw fixed in the 2026-12-08 Windows cumulative update.
+
+Background: [Cycode – NemesIIS (CVE-2026-142748)](https://cycode.com/blog/nemesiis-cve-2026-142748/)
+
+---
+
+## What the script checks
+
+For each server the script answers five questions:
+
+| # | Question | How it is answered |
+|---|---|---|
+| 1 | **Is the server exposed?** | IIS is installed (W3SVC service, InetStp registry or Web-Server feature) **and** classic ASP.NET is enabled (Web-Asp-Net / Web-Asp-Net45 feature, InetStp components, or a `PageHandlerFactory` / `aspnet_isapi.dll` handler in applicationHost.config). |
+| 2 | **Which fix applies?** | The OS build plus the .NET Framework family installed (3.5, 4.6.2–4.7.2, 4.8, 4.8.1) decide the required KB and the fixed `System.Web.dll` build. |
+| 3 | **Is the fix on disk?** | The script reads the file version of every `System.Web.dll` under `Microsoft.NET\Framework*` and in the GAC. **File versions decide.** The KB is supporting evidence only, because a later update replaces (supersedes) it. |
+| 4 | **Is the fix active?** | No pending reboot (CBS, Windows Update, ConfigMgr), last boot **after** the patch install time, and no `w3wp.exe` process started before the patch. |
+| 5 | **What could not be checked?** | Every gap goes into a per-server **Manual checks** list. Nothing is assumed. |
+
+### Patch install time vs. last reboot
+
+To prove the server was restarted after patching, the script looks for the exact install time of each required KB in:
+
+1. Windows Update agent history
+2. System event log, event 19 (WindowsUpdateClient)
+3. Setup event log, event 2 (CBS servicing)
+4. CBS package registry (`InstallTimeHigh/Low`)
+5. `Get-HotFix` (date only, used as a last resort)
+
+The earliest exact time is compared with `LastBootUpTime`. If only a date is available and it is the same day as the last boot, the restart cannot be proven and the server is reported as **REBOOT REQUIRED**. The report also lists the last five restarts with who or what started them (System event 1074).
+
+### Other checks
+
+- **Exchange / SharePoint** servers are flagged as high priority (ASP.NET on .NET Framework).
+- **Container hosts** (Docker / containerd) get a manual check: patching the host does not patch .NET Framework inside Windows container images.
+- **HTTP.sys / iis2bleed**: checked by OS build number (UBR) if you supply `-HttpSysMinUBR`. Otherwise the script looks for a 2026-12 or later cumulative update in Windows Update history.
+- **Threat hunt** (optional, `-ThreatHunt`):
+  - a regex search of the IIS and HTTPERR logs
+  - files in the web roots created or changed recently (`.aspx`, `.ashx`, `.config`, `.dll` …)
+  - a count of ASP.NET event 1309
+
+---
+
+## Results
+
+Each server gets one action. The report sorts servers by this priority:
+
+| Action | Colour | Meaning |
+|---|---|---|
+| **INVESTIGATE** | 🔴 | A threat-hunt log pattern matched. Triage this before anything else. |
+| **PATCH REQUIRED** | 🔴 | IIS + ASP.NET present and `System.Web.dll` is below the fixed build. |
+| **ESCALATE** | 🔴 | IIS + ASP.NET present but no fix is mapped for this OS or .NET version (for example Server 2012 R2, or .NET older than 4.6.2). |
+| **REBOOT REQUIRED** | 🟡 | The fix is on disk but not proven active: a reboot is pending, the server hasn't rebooted since the patch, a `w3wp.exe` is older than the patch, or the restart time cannot be proven. |
+| **CHECK MANUALLY** | 🟡 | The server was unreachable, or there was not enough data to decide. |
+| **NOT EXPOSED - PATCH IN CYCLE** | 🔵 | Vulnerable .NET Framework, but no IIS or classic ASP.NET. Patch in the normal cycle. |
+| **PATCHED** | 🟢 | IIS + ASP.NET present, fixed `System.Web.dll`, and a restart after the patch is proven. |
+| **NOT EXPOSED** | 🟢 | No IIS or classic ASP.NET, and the files are fixed. |
+
+HTTP.sys, container and threat-hunt findings don't change the NemesIIS action. They show in their own columns and in the Manual checks list.
+
+---
+
+## Requirements
+
+| Requirement | Notes |
+|---|---|
+| Windows PowerShell 5.1 or PowerShell 7 | Run from a Windows machine |
+| Local administrator rights on each target | Needed for the registry, CBS, event logs and IIS configuration |
+| WinRM (TCP 5985/5986) | Remote targets only. `Enable-PSRemoting` is on by default on Windows Server 2012 and later. |
+| RSAT Active Directory module | Only with `-DiscoverADServers` |
+| Read access to the domain | Only with `-DiscoverADServers` |
+
+The scan is **read-only**: it changes nothing on the targets.
+
+---
+
+## Usage
+
+```powershell
+# 1. Local server only (run in an elevated PowerShell on the server itself)
+.\Invoke-NemesIISScan.ps1
+
+# 2. Specific servers
+.\Invoke-NemesIISScan.ps1 -ComputerName web01, web02, exch01
+
+# 3. Every enabled Windows Server in AD, 32 in parallel
+.\Invoke-NemesIISScan.ps1 -DiscoverADServers -ThrottleLimit 32
+
+# 4. Limit discovery to one OU and run the optional threat hunt
+.\Invoke-NemesIISScan.ps1 -DiscoverADServers -SearchBase "OU=Servers,DC=contoso,DC=local" -ThreatHunt -HuntDays 30
+
+# 5. Other credentials and a fixed output folder
+.\Invoke-NemesIISScan.ps1 -ComputerName web01 -Credential (Get-Credential) -OutputPath D:\Reports\NemesIIS
+
+# 6. Server list from a file
+.\Invoke-NemesIISScan.ps1 -ComputerName (Get-Content .\servers.txt)
+
+# 7. Scheduled task / RMM: no prompt, exit code for alerting
+.\Invoke-NemesIISScan.ps1 -DiscoverADServers -RMM -NoPrompt
+```
+
+When the script runs with no `-ComputerName` and no `-DiscoverADServers`, it scans only the local server. It says so in the console and at the top of the report. When the scan finishes it asks whether to open the HTML report. Use `-OpenReport` to open it without asking, or `-NoPrompt` to skip the question.
+
+If PowerShell blocks the script because it was downloaded:
+
+```powershell
+Unblock-File .\Invoke-NemesIISScan.ps1
+```
+
+---
+
+## Parameters
+
+| Parameter | Default | Description |
+|---|---|---|
+| `-ComputerName` | local computer | One or more servers to scan |
+| `-DiscoverADServers` | off | Adds every enabled computer account whose `OperatingSystem` is `Windows Server*` |
+| `-SearchBase` | whole domain | OU distinguished name that limits AD discovery |
+| `-Credential` | current user | Credentials for WinRM |
+| `-OutputPath` | `.\NemesIIS-Scan-yyyyMMdd-HHmm` | Folder for the reports |
+| `-ThrottleLimit` | 16 | Number of servers scanned in parallel (1–64) |
+| `-ThreatHunt` | off | Runs the log, web-root and event 1309 triage |
+| `-HuntDays` | 14 | How many days back the threat hunt looks (1–90) |
+| `-HuntPattern` | see script | Regex for the log search. No public IoCs existed when this was written, so treat hits as leads. |
+| `-HttpSysMinUBR` | empty | Hashtable of OS build to the minimum UBR of the December 2026 cumulative update. This makes the HTTP.sys check definitive. Example: `@{ 20348 = <UBR>; 26100 = <UBR> }` |
+| `-OpenReport` | off | Opens `Report.html` when done, without asking |
+| `-NoPrompt` | off | Never asks to open the report |
+| `-RMM` | off | Returns an exit code (see below) and suppresses the prompt |
+
+### Exit codes (`-RMM`)
+
+| Code | Meaning |
+|---|---|
+| `0` | All servers are PATCHED or NOT EXPOSED |
+| `1` | At least one server needs a reboot, a manual check, or patching in the normal cycle |
+| `2` | At least one server is INVESTIGATE, PATCH REQUIRED or ESCALATE |
+
+---
+
+## Output
+
+Each run writes a folder with:
+
+| File | Contents |
+|---|---|
+| `Report.html` | The report on its own, needing no internet connection. Contents: <ul><li>a status headline ("X of Y IIS + ASP.NET servers protected") with a progress bar</li><li>tiles per action that filter the table when clicked</li><li>a server table you can sort and filter</li><li>a Manual checks list</li><li>expandable details per server: DLL versions, patch time vs. boot, restart history, sites and bindings, w3wp processes</li><li>the fix table and the decision logic</li></ul> |
+| `Summary.csv` | One row per server, for Excel or Power BI |
+| `ManualChecks.csv` | One row per open item, with empty `Owner` and `Resolved` columns for tracking |
+| `Details.json` | Every collected field, for automation or for rebuilding the report |
+
+The report prints cleanly and records the script version, author, the computer that ran the scan, and the account that ran it.
+
+---
+
+## Fix matrix
+
+| OS | Build | .NET | KB | Fixed `System.Web.dll` |
+|---|---|---|---|---|
+| Server 2016 / Win10 1607 | 14393 | 4.8 | KB5137295 | 4.8.4813.0 |
+| Server 2016 / Win10 1607 | 14393 | 3.5, 4.6.2–4.7.2 | KB5134786 | 2.0.50727.8990 / 4.7.4152.0 |
+| Server 2019 / Win10 1809 | 17763 | 3.5, 4.8 | KB5137289 | 2.0.50727.9077 / 4.8.4813.0 |
+| Server 2019 / Win10 1809 | 17763 | 3.5, 4.6.2–4.7.2 | KB5137290 | 2.0.50727.9077 / 4.7.4152.0 |
+| Win10 21H2 / 22H2 | 19044 / 19045 | 3.5, 4.8.1 | KB5137285 | 2.0.50727.9192 / 4.8.9366.0 |
+| Win10 21H2 / 22H2 | 19044 / 19045 | 3.5, 4.8 | KB5137288 | 2.0.50727.9192 / 4.8.4813.0 |
+| Server 2022 | 20348 | 3.5, 4.8.1 | KB5137284 | 2.0.50727.9192 / 4.8.9366.0 |
+| Server 2022 | 20348 | 3.5, 4.8 | KB5137287 | 2.0.50727.9192 / 4.8.4813.0 |
+| Win11 23H2 | 22631 | 3.5, 4.8.1 | KB5137286 | 2.0.50727.9192 / 4.8.9366.0 |
+| Server 2025 / Win11 24H2, 25H2 | 26100 / 26200 | 3.5, 4.8.1 | KB5137282 | 2.0.50727.9192 / 4.8.9366.0 |
+| Win11 26H1 | 28000 ¹ | 4.8.1 | KB5137297 | 4.8.9366.0 |
+| Win11 26H1 | 28000 ¹ | 3.5 | KB5138063 | 2.0.50727.9192 |
+| Win11 26H2 | 26300 ¹ | 3.5, 4.8.1 | KB5137299 | 2.0.50727.9192 / 4.8.10011.0 |
+
+¹ Build number not verified against an official source.
+
+Source: the Cycode write-up, which reflects Microsoft's 2026-12-08 release. **Check the table against [MSRC](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) before using results as compliance evidence.** The table is the `$Matrix` block at the top of the script and is easy to update.
+
+Windows Server 2012 R2 and other builds not in the table are reported as **ESCALATE** (if exposed). Check Microsoft for fix or ESU availability.
+
+---
+
+## Limitations
+
+- **Not a compromise assessment.** The script shows patch and restart state. A server that was exploited before patching is still compromised after it. Use `-ThreatHunt` as triage only.
+- **Internet exposure is not determined.** The report lists site bindings. Check them against your firewall and reverse-proxy rules to set priorities.
+- **A missing KB does not mean a missing fix.** Superseding updates and installs through WSUS, ConfigMgr or manual MSU may not show the KB. File versions decide.
+- **Event logs roll over.** On busy servers the December 2026 install events may already be gone. Windows Update history and the CBS registry are not affected.
+- **Containers.** Windows container images must be rebuilt separately: `aspnet` 4.8/4.8.1 tags dated `20261208` or later. For .NET 3.5 images, install the update in the Dockerfile.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `CHECK MANUALLY` with "WinRM cannot complete the operation" | Check DNS, WinRM listener (`winrm quickconfig`), firewall 5985/5986, and local admin rights. Or run the script locally on the server. |
+| Many AD servers unreachable | Stale computer accounts. The console shows how many have no logon in the last 60 days. Use `-SearchBase` to narrow the scope. |
+| `REBOOT REQUIRED` on a server you know was rebooted | No exact install time was found and the patch and reboot fall on the same day. See *Patch install vs. last boot* under Server details. |
+| HTTP.sys shows `Unverified` everywhere | Updates are installed outside Windows Update. Supply `-HttpSysMinUBR` with the December build numbers. |
+| Report does not open | Server Core or no browser. Copy `Report.html` to a workstation. |
+
+---
+
+## Version history
+
+| Version | Date | Changes |
+|---|---|---|
+| 3.1 | 2026-12-10 | Report redesign: status headline, combined restart column, author and version shown. Exact install time from four sources, plus restart history. PATCHED - VERIFY removed. Local-scan notice and prompt to open the report. |
+| 3.0 | 2026-12-10 | Rewrite: file-version patch check, exposure logic, parallel WinRM, manual-check list, HTML/CSV/JSON reports |
+
+---
+
+## Author
+
+**Peter Schmidt** — [msdigest.net](https://msdigest.net)
+
+## Disclaimer
+
+Provided as-is, without warranty. Test in your environment before relying on the results. Always confirm patch requirements against Microsoft's official guidance.
