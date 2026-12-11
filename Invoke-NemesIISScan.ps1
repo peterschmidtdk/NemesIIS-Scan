@@ -61,8 +61,10 @@
 
 .NOTES
     Author : Peter Schmidt
-    Version: 3.2 (2026-12-10)
-    Changes: 3.2 - Adds CVE-2026-105519 (IIS out-of-band, 2026-12-10): OS build check, KB evidence, Forms auth
+    Version: 3.3 (2026-12-11)
+    Changes: 3.3 - Report: clearer fix columns (name, update type and CVE), column legend, exploitation
+                   status in header; NemesIIS marked as used in ransomware campaigns (CISA, 2026-12-11)
+             3.2 - Adds CVE-2026-105519 (IIS out-of-band, 2026-12-10): OS build check, KB evidence, Forms auth
                    detection, combined verdict; NemesIIS status updated to exploited / CISA KEV
              3.1 - Report redesign (status headline, combined restart column, author/version in report);
                    PATCHED - VERIFY removed: unproven restart = REBOOT REQUIRED, other gaps listed but not blocking;
@@ -99,12 +101,12 @@ param(
 $Meta = [ordered]@{
     Tool          = 'NemesIIS Scan'
     Subtitle      = 'CVE-2026-142748 + CVE-2026-105519 exposure, patch & reboot check'
-    ScriptVersion = '3.2'
-    VersionDate   = '2026-12-10'
+    ScriptVersion = '3.3'
+    VersionDate   = '2026-12-11'
     Author        = 'Peter Schmidt'
     CVE           = 'CVE-2026-142748'
     Name          = 'NemesIIS'
-    CVSS          = '9.8 (CVSS 3.1). Exploited in the wild; CISA KEV since 2026-12-09'
+    CVSS          = '9.8 (CVSS 3.1). Exploited in the wild; CISA KEV since 2026-12-09, flagged by CISA as used in ransomware campaigns'
     Released      = '2026-12-08'
     Summary       = 'Unauthenticated code injection in the ASP.NET runtime compilation pipeline of .NET Framework 3.5 and 4.6.2-4.8.1. One crafted HTTP request to an ASP.NET application hosted on IIS runs code with the application pool identity. Reproduced against a default IIS + ASP.NET install with the unchanged Default Web Site. ASP.NET Core and .NET 5+ are not affected.'
     Remediation   = 'No workaround published. Install the 2026-12-08 .NET Framework update for the OS and .NET version, then reboot (or at minimum recycle every ASP.NET application pool) so w3wp.exe loads the fixed System.Web.dll.'
@@ -776,7 +778,7 @@ h2{font-size:17px;margin:0 0 12px}h3{font-size:14px;margin:14px 0 6px}
 .tile strong{font-size:24px;margin-right:8px}.tile span{font-weight:600}.tile small{display:block;opacity:.85;font-size:12px;margin-top:2px}.tile.active{border-color:var(--ink)}
 .facts{display:flex;flex-wrap:wrap;gap:22px;margin-top:14px;color:var(--mute);font-size:13px}.facts b{color:var(--ink);font-size:16px;margin-right:4px}
 table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
-th{background:#eef2f6;position:sticky;top:0;cursor:pointer;white-space:nowrap}tbody tr:hover td{background:#f8fafc}
+th{background:#eef2f6;position:sticky;top:0;cursor:pointer;white-space:nowrap;vertical-align:bottom}th small{display:block;font-weight:400;color:var(--mute);font-size:11px}tbody tr:hover td{background:#f8fafc}
 .scroll{overflow-x:auto}.b{display:inline-block;padding:2px 9px;border-radius:10px;font-size:12px;font-weight:600;white-space:nowrap}
 .bad{background:#fde2e1;color:#9b1c1c}.warn{background:#fef1c7;color:#8a4b08}.good{background:#dcf5e3;color:#14632f}.info{background:#dde9fd;color:#1d4ab0}.mute{background:#eceff3;color:#5b6b7c}
 .iis-yes{background:#1d4ab0;color:#fff}.sub{display:block;font-size:12px;color:var(--mute);margin-top:3px}.nw{white-space:nowrap}
@@ -818,7 +820,7 @@ apply();
     [void]$sb.Append('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">')
     [void]$sb.AppendFormat('<meta name="author" content="{0}"><meta name="generator" content="{1} v{2}">', (ConvertTo-HtmlText $Meta.Author), $Meta.Tool, $Meta.ScriptVersion)
     [void]$sb.AppendFormat('<title>{0} - {1}</title>{2}</head><body>', $Meta.Tool, (Get-Date -Format 'yyyy-MM-dd'), $css)
-    [void]$sb.AppendFormat('<header><h1>{0}</h1><p>{1} &middot; generated {2} &middot; {3} server(s) &middot; v{4} by {8}</p><span class="cve">{5} &middot; {6} &middot; CVSS 9.8 &middot; fix {7}</span> <span class="cve">{9} &middot; IIS out-of-band &middot; CVSS 8.1 &middot; fix {10}</span></header><main>',
+    [void]$sb.AppendFormat('<header><h1>{0}</h1><p>{1} &middot; generated {2} &middot; {3} server(s) &middot; v{4} by {8}</p><span class="cve">{6} ({5}) &middot; CVSS 9.8 &middot; exploited, ransomware &middot; .NET update {7}</span> <span class="cve">IIS access bypass ({9}) &middot; CVSS 8.1 &middot; exploited &middot; Windows update {10}</span></header><main>',
         $Meta.Tool, (ConvertTo-HtmlText $Meta.Subtitle), (Get-Date -Format 'yyyy-MM-dd HH:mm'), $total, $Meta.ScriptVersion, $Meta.CVE, $Meta.Name, $Meta.Released, (ConvertTo-HtmlText $Meta.Author), $Meta.Cve2, $Meta.Cve2Released)
 
     # ---- Scope notice for a single local scan ----
@@ -858,8 +860,8 @@ apply();
     $facts = [ordered]@{
         'servers scanned'          = $total
         'with IIS'                 = & $count { $_.IISInstalled -eq 'YES' }
-        'missing .NET fix'         = & $count { $_.FileStatus -eq 'VULNERABLE' }
-        'missing OOB fix'          = & $count { $_.OobStatus -eq 'VULNERABLE' }
+        'missing NemesIIS fix (.NET)'        = & $count { $_.FileStatus -eq 'VULNERABLE' }
+        'missing IIS bypass fix (Windows)'   = & $count { $_.OobStatus -eq 'VULNERABLE' }
         'reboot pending'           = & $count { $_.RebootPending -eq $true }
         'unreachable'              = & $count { $_.ScanError }
         'open manual checks'       = (@($sorted | ForEach-Object { @($_.ManualChecks).Count }) | Measure-Object -Sum).Sum
@@ -873,7 +875,10 @@ apply();
     $nUnk = & $count { $_.IISInstalled -eq 'UNKNOWN' -or $_.Exposure -eq 'UNKNOWN' }
     [void]$sb.AppendFormat('<section><h2>Servers</h2><div class="toolbar"><div class="seg" id="view" data-default="{0}" title="Only servers with IIS can be attacked through NemesIIS"><button data-view="IIS">IIS installed<span>{1}</span></button><button data-view="Exposed">IIS + ASP.NET (affected)<span>{2}</span></button><button data-view="Unknown">IIS unknown<span>{4}</span></button><button data-view="All">All servers<span>{3}</span></button></div><input type="search" id="q" placeholder="Filter by server, OS, KB, status..."><span class="muted">Click a tile to filter by action, a header to sort.</span></div><p class="hidden-note" id="hiddenNote"></p><div class="scroll"><table id="main"><thead><tr>',
         $View, $nIIS, $nExp, $total, $nUnk)
-    foreach ($h in 'Server', 'Action', 'IIS', 'ASP.NET', 'OS', '.NET', '.NET fix (142748)', 'OS fix (105519)', 'Restart', 'Last boot', 'HTTP.sys', 'Open checks') { [void]$sb.AppendFormat('<th>{0}</th>', $h) }
+    $heads = @('Server', 'Action', 'IIS', 'ASP.NET', 'OS', '.NET<small>version</small>',
+        'NemesIIS fix<small>.NET update &middot; CVE-2026-142748</small>', 'IIS bypass fix<small>Windows update &middot; CVE-2026-105519</small>',
+        'Restart<small>after .NET patch &middot; last boot</small>', 'HTTP.sys<small>CVE-2026-145705</small>', 'Open checks')
+    foreach ($h in $heads) { [void]$sb.AppendFormat('<th>{0}</th>', $h) }
     [void]$sb.Append('</tr></thead><tbody>')
     $patchLabel = @{ 'FIXED' = @('Patched', 'good'); 'VULNERABLE' = @('Not patched', 'bad'); 'NO FIX MAPPED' = @('No fix available', 'bad'); 'UNKNOWN' = @('Unknown', 'warn') }
     foreach ($r in $sorted) {
@@ -902,13 +907,15 @@ apply();
         $ol = switch ($r.OobStatus) { 'FIXED' { @('Patched', 'good') } 'VULNERABLE' { @('Not patched', 'bad') } 'REBOOT PENDING' { @('Reboot pending', 'warn') } 'NO FIX MAPPED' { @('No fix available', 'bad') } default { @('Unknown', 'warn') } }
         $oobKbCell = @(foreach ($e in @($r.OobEvidence)) { if ($e.Found) { "$($e.KB) &#10003;" } else { "$($e.KB) &#10007;" } }) -join ' '
         [void]$sb.AppendFormat('<td class="nw" title="{0}">{1}<span class="sub">{2}</span></td>', (ConvertTo-HtmlText $r.OobDetail), (Get-Badge $ol[0] $ol[1]), $(if ($oobKbCell) { $oobKbCell } else { ConvertTo-HtmlText $r.OobKB }))
-        [void]$sb.AppendFormat('<td class="nw">{0}<span class="sub">{1}</span></td>', (Get-Badge $rs[0] $rs[1]), $(if ($r.PatchInstalledAt) { 'patch {0}{1}<br>boot {2}' -f (Format-When $r.PatchInstalledAt), $(if ("$($r.PatchTimeSource)" -like '*date only*') { ' (date only)' } else { '' }), (Format-When $r.LastBoot) } else { '' }))
-        [void]$sb.AppendFormat('<td class="nw" data-sort="{0}">{1}<span class="sub">{2}</span></td>', $(if ($r.LastBoot) { ([datetime]$r.LastBoot).ToString('s') } else { '' }), (Format-When $r.LastBoot), $(if ($null -ne $r.UptimeDays) { "up $($r.UptimeDays) d" } else { '' }))
+        # Restart column also carries the last boot and uptime (no separate Last boot column, keeps the table narrow).
+        $bootLine = if ($r.LastBoot) { 'boot {0} &middot; up {1} d' -f (Format-When $r.LastBoot), $r.UptimeDays } else { '' }
+        $patchLine = if ($r.PatchInstalledAt) { 'patch {0}{1}<br>' -f (Format-When $r.PatchInstalledAt), $(if ("$($r.PatchTimeSource)" -like '*date only*') { ' (date only)' } else { '' }) } else { '' }
+        [void]$sb.AppendFormat('<td class="nw" data-sort="{0}">{1}<span class="sub">{2}{3}</span></td>', $(if ($r.LastBoot) { ([datetime]$r.LastBoot).ToString('s') } else { '' }), (Get-Badge $rs[0] $rs[1]), $patchLine, $bootLine)
         $hs = if ($r.HttpSys -in 'PATCHED', 'LIKELY PATCHED') { 'good' } elseif ($r.HttpSys -in 'NOT PATCHED', 'LIKELY MISSING') { 'bad' } else { 'warn' }
         [void]$sb.AppendFormat('<td class="nw">{0}</td>', (Get-Badge ((Get-Culture).TextInfo.ToTitleCase("$($r.HttpSys)".ToLower())) $hs))
         [void]$sb.AppendFormat('<td>{0}</td></tr>', $(if ($mc) { Get-Badge $mc 'warn' } else { '' }))
     }
-    [void]$sb.Append('</tbody></table></div><p class="muted">Hover over the patch column for System.Web.dll versions. Full evidence per server is under Server details.</p></section>')
+    [void]$sb.Append('</tbody></table></div><p class="muted"><b>NemesIIS fix</b>: the 2026-12-08 .NET Framework update, checked by the System.Web.dll file version (hover for versions; KB &#10003; = install record found). <b>IIS bypass fix</b>: the 2026-12-10 out-of-band Windows update, checked by the OS build (hover for build). Both are separate updates, and a server needs both. Full evidence per server is under Server details.</p></section>')
 
     # ---- Manual checks ----
     $withManual = @($sorted | Where-Object { @($_.ManualChecks).Count })
