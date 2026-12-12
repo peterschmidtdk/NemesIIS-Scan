@@ -1,13 +1,14 @@
 # NemesIIS Scan
 
-**CVE-2026-142748 (NemesIIS) + CVE-2026-105519 exposure, patch & reboot check for Windows servers running IIS + ASP.NET**
+**Exposure, patch & reboot check for three IIS flaws from December 2026: NemesIIS (CVE-2026-142748), IIS access bypass (CVE-2026-105519) and iis2bleed (CVE-2026-145705)**
 
-`Invoke-NemesIISScan.ps1` finds out, for one server or every server in Active Directory, whether it can be attacked through two IIS flaws that are both exploited in the wild:
+`Invoke-NemesIISScan.ps1` finds out, for one server or every server in Active Directory, whether it can be attacked through three IIS flaws from December 2026:
 
-- **CVE-2026-142748 (NemesIIS)**, fixed by the 2026-12-08 .NET Framework update.
-- **CVE-2026-105519**, fixed by the 2026-12-10 out-of-band Windows update.
+- **CVE-2026-142748 (NemesIIS)**, fixed by the 2026-12-08 .NET Framework update. Exploited.
+- **CVE-2026-105519 (IIS access bypass)**, fixed by the 2026-12-10 out-of-band Windows update. Exploited.
+- **CVE-2026-145705 (iis2bleed)**, fixed by the 2026-12-08 Windows cumulative update. RCE chain demonstrated.
 
-For each server it checks whether both fixes are installed, and whether they are actually active because the server has been restarted. The output is an HTML report that lets you filter and sort servers, plus CSV and JSON exports for further processing.
+For each server and each flaw it checks whether the fix is installed, **which KB installed it** (or which KB is still needed), and whether the fix is active because the server has been restarted. The output is an HTML report that lets you filter and sort servers, plus CSV and JSON exports for further processing.
 
 ![NemesIIS Scan report preview](report-preview.png)
 
@@ -20,7 +21,7 @@ For each server it checks whether both fixes are installed, and whether they are
 | | |
 |---|---|
 | **CVE** | [CVE-2026-142748](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) ("NemesIIS") |
-| **Severity** | CVSS 3.1 9.8. Exploited in the wild; in CISA KEV since 2026-12-09 |
+| **Severity** | CVSS 3.1 9.8. Exploited in the wild; in CISA KEV since 2026-12-09, flagged by CISA as used in ransomware campaigns |
 | **Fix released** | 2026-12-08 (.NET Framework security update) |
 | **Affected** | ASP.NET runtime compilation in .NET Framework 3.5 and 4.6.2 – 4.8.1, hosted on IIS. Windows 10/11 and Windows Server 2016 – 2025. |
 | **Not affected** | ASP.NET Core and .NET 5 or later |
@@ -46,7 +47,17 @@ Both flaws were exploited before many servers were patched. Microsoft's guidance
 
 Microsoft Defender Antivirus detects exploitation as `Exploit:Win32/IISMemLeak.BT`, and Defender for Endpoint has alerts such as *Possible IIS web shell*, *Suspicious IIS worker process behavior* and *IIS worker process loaded suspicious .NET assembly*. Check those in your tenant for any server the scan reports as exposed.
 
-The scan also reports on **CVE-2026-145705 ("iis2bleed")**, an HTTP.sys information disclosure flaw fixed in the 2026-12-08 Windows cumulative update.
+### CVE-2026-145705 (iis2bleed)
+
+| | |
+|---|---|
+| **CVE** | [CVE-2026-145705](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705) |
+| **Severity** | CVSS 3.1 7.5, Microsoft severity Important. Researchers chained it to remote code execution by leaking the ASP.NET machine key. |
+| **Fix released** | 2026-12-08, Windows cumulative update. The 2026-12-10 out-of-band update is cumulative and includes it. |
+| **Cause** | Out-of-bounds read in the HTTP.sys kernel driver (HTTP/2 and HTTP/3 range responses) |
+| **Affected** | Windows Server 2019, 2022, 2025 and supported Windows 10/11. **Server 2016 is not listed.** |
+
+Earlier versions reported on **CVE-2026-145705 ("iis2bleed")**, an HTTP.sys information disclosure flaw fixed in the 2026-12-08 Windows cumulative update.
 
 Background: [Cycode – NemesIIS (CVE-2026-142748)](https://cycode.com/blog/nemesiis-cve-2026-142748/)
 
@@ -82,10 +93,10 @@ The earliest exact time is compared with `LastBootUpTime`. If only a date is ava
 - **Exchange / SharePoint** servers are flagged as high priority (ASP.NET on .NET Framework).
 - **Container hosts** (Docker / containerd) get a manual check: patching the host does not patch .NET Framework inside Windows container images.
 - **HTTP.sys / iis2bleed**: a server at or above the CVE-2026-105519 fixed build also has the December Windows fixes, because the out-of-band update is cumulative. Otherwise the check uses `-HttpSysMinUBR` if supplied, or looks for a 2026-12 or later cumulative update in Windows Update history.
-- **Threat hunt** (optional, `-ThreatHunt`):
-  - a regex search of the IIS and HTTPERR logs
-  - files in the web roots created or changed recently (`.aspx`, `.ashx`, `.config`, `.dll` …)
-  - a count of ASP.NET event 1309
+- **Static ASP.NET machine keys** in web.config / machine.config are flagged: a leaked static key (NemesIIS, iis2bleed) stays valid after patching.
+- **Threat hunt** (optional, `-ThreatHunt`), split into strong signals and leads:
+  - **Strong (any hit = INVESTIGATE):** Microsoft Defender detections related to IIS/webshells; `w3wp.exe` starting shells or recon tools (needs Security event 4688 with command line, or Sysmon); IIS native modules loaded from outside the IIS folder.
+  - **Leads (manual checks):** requests for 8.3 short names (`~1`) answered 404/206 in the IIS logs (iis2bleed-style; scanners do the same); web files created or changed in the period; ASP.NET event 1309; hits for your own `-HuntPattern`.
 
 ---
 
@@ -95,14 +106,14 @@ Each server gets one action. The report sorts servers by this priority:
 
 | Action | Colour | Meaning |
 |---|---|---|
-| **INVESTIGATE** | 🔴 | A threat-hunt log pattern matched. Triage this before anything else. |
-| **PATCH REQUIRED** | 🔴 | IIS + ASP.NET present and a fix is missing: the .NET update (NemesIIS), the out-of-band Windows update (CVE-2026-105519), or both. |
+| **INVESTIGATE** | 🔴 | Threat hunt found a strong signal: a Defender detection, `w3wp.exe` starting a shell, or a non-Microsoft IIS module. Triage this before anything else. |
+| **PATCH REQUIRED** | 🔴 | A fix the server is exposed to is missing: NemesIIS or CVE-2026-105519 (servers with IIS + classic ASP.NET), or iis2bleed (any server with IIS). |
 | **ESCALATE** | 🔴 | IIS + ASP.NET present but no fix is mapped for this OS or .NET version (for example Server 2012 R2, or .NET older than 4.6.2). |
 | **REBOOT REQUIRED** | 🟡 | The fix is on disk but not proven active: a reboot is pending, the server hasn't rebooted since the patch, a `w3wp.exe` is older than the patch, or the restart time cannot be proven. |
 | **CHECK MANUALLY** | 🟡 | The server was unreachable, or there was not enough data to decide. |
 | **NOT EXPOSED - PATCH IN CYCLE** | 🔵 | A fix is missing, but there is no IIS or classic ASP.NET. Patch in the normal cycle. |
-| **PATCHED** | 🟢 | IIS + ASP.NET present, both fixes installed, and a restart after patching is proven. |
-| **NOT EXPOSED** | 🟢 | No IIS or classic ASP.NET, and both fixes are installed. |
+| **PATCHED** | 🟢 | IIS present, every fix it is exposed to installed and active (restart proven). |
+| **NOT EXPOSED** | 🟢 | No IIS, and all fixes are installed anyway. |
 
 HTTP.sys, container and threat-hunt findings don't change the NemesIIS action. They show in their own columns and in the Manual checks list.
 
@@ -169,9 +180,9 @@ Unblock-File .\Invoke-NemesIISScan.ps1
 | `-ThrottleLimit` | 16 | Number of servers scanned in parallel (1–64) |
 | `-ThreatHunt` | off | Runs the log, web-root and event 1309 triage |
 | `-HuntDays` | 14 | How many days back the threat hunt looks (1–90) |
-| `-HuntPattern` | see script | Regex for the log search. No public IoCs existed when this was written, so treat hits as leads. |
+| `-HuntPattern` | none | Optional extra regex for the IIS/HTTPERR log search, for IoCs from your own sources. |
 | `-ReportView` | IIS | Which servers the report opens with: `IIS` (IIS confirmed), `Exposed` (IIS + ASP.NET confirmed), `Unknown`, or `All`. The reader can switch in the report. |
-| `-HttpSysMinUBR` | empty | Hashtable of OS build to the minimum UBR of the December 2026 cumulative update. This makes the HTTP.sys check definitive. Example: `@{ 20348 = <UBR>; 26100 = <UBR> }` |
+| `-HttpSysMinUBR` | empty | Optional override: OS build to minimum UBR for the iis2bleed fix, for builds where the table has no fixed build. Example: `@{ 19045 = <UBR> }` |
 | `-OpenReport` | off | Opens `Report.html` when done, without asking |
 | `-NoPrompt` | off | Never asks to open the report |
 | `-RMM` | off | Returns an exit code (see below) and suppresses the prompt |
@@ -223,6 +234,19 @@ The report prints cleanly and records the script version, author, the computer t
 
 Source: the Cycode write-up, which reflects Microsoft's 2026-12-08 release. **Check the table against [MSRC](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) before using results as compliance evidence.** The table is the `$Matrix` block at the top of the script and is easy to update.
 
+## Fix matrix: CVE-2026-145705 iis2bleed (Windows cumulative update, 2026-12-08)
+
+| OS | Build | KB | Fixed OS build |
+|---|---|---|---|
+| Server 2016 / Win10 1607 | 14393 | not listed by Microsoft (not affected) | |
+| Server 2019 / Win10 1809 | 17763 | KB5134640 | 17763.9623 |
+| Server 2022 | 20348 | KB5133464 | 20348.6016 |
+| Server 2025 | 26100 | KB5134635 (hotpatch KB5134633) | 26100.34029 |
+| Win11 24H2 / 25H2 / 26H2 | 26100 / 26200 / 26300 | KB5135566 (hotpatch KB5135659) | not published; KB record or CVE-2026-105519 build used |
+| Win10 21H2 / 22H2, Win11 26H1 | | see MSRC | CVE-2026-105519 build used |
+
+Any build at or above the CVE-2026-105519 fixed build also passes, because that update is cumulative. Source: Microsoft release notes as listed by Kudelski Security and others. The table is the `$HttpMatrix` block in the script.
+
 ## Fix matrix: CVE-2026-105519 (out-of-band Windows update, 2026-12-10)
 
 | OS | Build | KB | Fixed OS build |
@@ -267,6 +291,8 @@ Windows Server 2012 R2 and other builds not in the tables are reported as **ESCA
 
 | Version | Date | Changes |
 |---|---|---|
+| 3.4 | 2026-12-11 | All three CVEs validated: iis2bleed (CVE-2026-145705) by OS build with its own column; per CVE the report names the KB that installed the fix or the KB still needed; exposure per flaw (iis2bleed applies to any IIS server); static machine key detection; threat hunt rebuilt. |
+| 3.3 | 2026-12-11 | Report: fix columns named by update and CVE (NemesIIS fix / IIS bypass fix), column legend, last boot merged into the Restart column, exploitation status in the header. NemesIIS marked as used in ransomware campaigns (CISA). |
 | 3.2 | 2026-12-10 | Adds CVE-2026-105519: OS build check, KB evidence, Forms authentication detection, combined verdict. NemesIIS marked as exploited (CISA KEV). Report view filter. |
 | 3.1 | 2026-12-10 | Report redesign: status headline, combined restart column, author and version shown. Exact install time from four sources, plus restart history. PATCHED - VERIFY removed. Local-scan notice and prompt to open the report. |
 | 3.0 | 2026-12-10 | Rewrite: file-version patch check, exposure logic, parallel WinRM, manual-check list, HTML/CSV/JSON reports |
@@ -277,6 +303,7 @@ Windows Server 2012 R2 and other builds not in the tables are reported as **ESCA
 
 - [MSRC: CVE-2026-142748 (NemesIIS)](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748)
 - [MSRC: CVE-2026-105519](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519)
+- [MSRC: CVE-2026-145705 (iis2bleed)](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705)
 - [Microsoft: Customer guidance for the out-of-band IIS security update CVE-2026-105519](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
 - [Cycode: NemesIIS (CVE-2026-142748)](https://cycode.com/blog/nemesiis-cve-2026-142748/)
 
