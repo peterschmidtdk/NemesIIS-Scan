@@ -205,7 +205,7 @@ $hasAD = [bool](Get-Module -ListAvailable -Name ActiveDirectory)
             </WrapPanel>
             <WrapPanel>
               <TextBlock Text="CSV separator" VerticalAlignment="Center" Margin="0,0,4,0"/>
-              <ComboBox x:Name="cmbDelimiter" Width="110" SelectedIndex="0" Margin="0,2,14,2"><ComboBoxItem Content=", (comma)"/><ComboBoxItem Content="; (Excel, Danish)"/></ComboBox>
+              <ComboBox x:Name="cmbDelimiter" Width="130" SelectedIndex="0" Margin="0,2,14,2"><ComboBoxItem Content=", (comma)"/><ComboBoxItem Content="; (Excel, Danish)"/></ComboBox>
               <TextBlock Text="Report opens with" VerticalAlignment="Center" Margin="0,0,4,0"/>
               <ComboBox x:Name="cmbView" Width="90" SelectedIndex="0" Margin="0,2,14,2"><ComboBoxItem Content="IIS"/><ComboBoxItem Content="Exposed"/><ComboBoxItem Content="Unknown"/><ComboBoxItem Content="All"/></ComboBox>
               <CheckBox x:Name="chkOpenReport" Content="Open the report when done" IsChecked="True"/>

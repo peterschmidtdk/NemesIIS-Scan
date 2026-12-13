@@ -195,6 +195,10 @@ Unblock-File .\Invoke-NemesIISScan.ps1
 .\Start-NemesIISScan.ps1
 ```
 
+![NemesIIS Scan launcher](launcher-preview.png)
+
+*Mockup of the launcher with sample data.*
+
 It doesn't scan anything itself. It builds the command, shows it, and starts the scan script in a new PowerShell window, so you see the progress as usual. Everything it can do, the command line can do too.
 
 - **Presets:** quick local check, all servers in AD, patch list for the update team, incident triage. You can change every option afterwards.

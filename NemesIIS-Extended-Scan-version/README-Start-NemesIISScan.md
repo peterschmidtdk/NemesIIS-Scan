@@ -4,6 +4,10 @@
 
 Version 1.0, for NemesIIS Scan 8.1.6. It also works with older versions of the scan script; options a version doesn't have are greyed out.
 
+![NemesIIS Scan launcher](launcher-preview.png)
+
+*Mockup of the launcher with sample data (preset "All servers (AD)"). The real window uses standard Windows controls and scrolls when it's smaller than the screen.*
+
 ## The short version
 
 1. Put `Start-NemesIISScan.ps1` in the same folder as `Invoke-NemesIISScan.ps1`.
