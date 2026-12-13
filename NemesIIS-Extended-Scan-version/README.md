@@ -206,6 +206,8 @@ It doesn't scan anything itself. It builds the command, shows it, and starts the
 - Options the scan script version doesn't have are greyed out.
 - The last settings are kept in `%APPDATA%\NemesIIS-Scan\launcher.json` on that computer, including server names and OU if you entered them. Credentials are never saved; with "Use other credentials", the scan window asks for them.
 
+The full guide to the launcher is in [`README-Start-NemesIISScan.md`](README-Start-NemesIISScan.md).
+
 Needs Windows PowerShell 5.1 with a desktop (not Server Core). Run it as administrator to scan the local server; it offers to restart itself elevated. Without the launcher, `Show-Command .\Invoke-NemesIISScan.ps1` gives a plain built-in form with every parameter.
 
 ---
@@ -354,6 +356,8 @@ Windows Server 2012 R2 and other builds not in the tables are reported as **ESCA
 ---
 
 ## What changed from 7.2 to 8.x
+
+For upgrade notes and a version-by-version list, see [`README-7.2-to-8.1.6.md`](README-7.2-to-8.1.6.md).
 
 Version 7.2 by Thomas Friis is the base of 8.x. Everything in 7.2 is still there and still opt-in: `-Fast`, `-PreCheck`, `-SkipStale`, `-LiveReport`, `-DeepHunt`, `-Conservative`, `-FullExport`, `-ExportMissing` and `-CsvDelimiter`. This section lists what 8.x (up to 8.1.6) changed or added on top.
 
